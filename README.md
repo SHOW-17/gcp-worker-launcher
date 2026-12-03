@@ -3,7 +3,7 @@
 GCP Worker の VM を作る・消すだけの workflow。秘密は置いていません。
 
 - GitHub Actions から鍵なし（Workload Identity Federation / OIDC）で Google Cloud に入り、VM を 1 台作る・消すだけ
-- VM の設定は workflow に直書き。起動時の入力は `create` / `delete` の 2 択だけ
+- VM の設定は workflow に直書き。`worker-vm.yml` の入力は `create` / `delete` の 2 択だけ（`compute-job.yml` は形を確かめた入力だけ受け付ける）
 - `main` は Ruleset で保護（直接 push・force push・削除を拒否）
 
 ## ファイル
@@ -20,3 +20,15 @@ GCP Worker の VM を作る・消すだけの workflow。秘密は置いてい�
 ```
 
 プロジェクト ID は引数で渡せる（`bash setup-gcp.sh <PROJECT_ID>`）。省くと `gcloud config get-value project` を使う。
+
+## 計算用（`compute/`・`compute-job.yml`）
+
+Worker VM とは別のプール・SA・ロールを使う、計算だけの VM の workflow と準備。秘密は置いていません（`lightsail-cert.pem` は公開の証明書）。
+
+| ファイル | 中身 |
+|---|---|
+| `compute/c1.sh` | Cloud Shell の 1 行から呼ぶ。下見 → 予算の通知 → `setup-compute.sh` → 読み返し。質問はしない。VM は作らない |
+| `compute/setup-compute.sh` | 計算用の部品を作り、読み返す |
+| `compute/vm_startup.sh`・`vm_runner.py` | 計算用 VM の中で動く物 |
+
+予算は**通知だけ**で、課金を止める機能ではありません。同じ予算があれば作りません。プロジェクトか請求先が想定と違うとき・請求先が 1 つに決まらないときは止まります。
