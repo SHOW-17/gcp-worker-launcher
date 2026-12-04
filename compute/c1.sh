@@ -22,7 +22,7 @@ for c in gcloud jq curl flock openssl; do command -v "$c" >/dev/null || die "$c 
 exec 9>"${HOME}/.compute-c1.lock"; flock -n 9 || die "別の実行が動いている"
 openssl x509 -in "$HERE/lightsail-cert.pem" -noout 2>/dev/null && ! grep -q 'PRIVATE KEY' "$HERE/lightsail-cert.pem" || die "公開の証明書が無いか壊れている"
 [ -s "$HERE/setup-compute.sh" ] || die "setup-compute.sh が無い"
-curl -fsS "https://api.github.com/repos/SHOW-17/gcp-worker-launcher" 2>/dev/null | jq -e --arg i "$REPO_ID" '(.id | tostring) == $i and .owner.id == 220997719' >/dev/null || die "GitHub を読めないか、リポが想定と違う（時間を置いて同じ 1 行を流し直してよい）"
+curl -fsS --retry 3 "https://api.github.com/repos/SHOW-17/gcp-worker-launcher" >"$TMP/gh" 2>/dev/null; jq -e --arg i "$REPO_ID" '(.id | tostring) == $i and .owner.id == 220997719' "$TMP/gh" >/dev/null 2>&1 || die "GitHub を読めないか、リポが想定と違う（時間を置いて同じ 1 行を流し直してよい）"
 
 say "下見（プロジェクト）"
 p=$(gcloud projects describe "$PROJECT_ID" --format=json 2>"$TMP/err") || { scrub <"$TMP/err" >&2; die "プロジェクトを読めない（ログイン中のアカウントか、認可を確かめる）"; }
@@ -46,19 +46,25 @@ if ! b=$(info); then
   fi
   b=$(info) || die "請求先を読めない"
 fi
-ACC=$(jq -er 'select(.billingEnabled == true) | .billingAccountName' <<<"${b:-null}" 2>/dev/null) || die "請求先が付いていないか読めない"
-[[ "$ACC" =~ ^billingAccounts/[0-9A-F]{6}-[0-9A-F]{6}-[0-9A-F]{6}$ ]] || die "請求先が 1 つに決まらない"
+ACC=$(jq -er 'if type == "object" then (.billingAccountName // "") else error end' <<<"${b:-null}" 2>/dev/null) || die "請求先を読めない（返事の形が想定と違う）。何も変えていない"
+[ -n "$ACC" ] || die "請求先: このプロジェクトに付いていない（空）。何も変えていない"
+[[ "$ACC" =~ ^billingAccounts/[0-9A-F]{6}-[0-9A-F]{6}-[0-9A-F]{6}$ ]] || die "請求先: 返事の形が想定と違う。何も変えていない"
 A="${ACC#billingAccounts/}"
-retry accounts || die "請求先の一覧を読めない"; accs=$(cat "$TMP/accs")
-jq -e --arg a "$ACC" 'type == "array" and ([.[] | select(.open == true)] | length) == 1 and ([.[] | select(.open == true)][0].name == $a)' <<<"$accs" >/dev/null \
-  || die "使える請求先が 1 つでない、またはプロジェクトの請求先と違う（複数なら勝手に選ばない）"
-jq -e --arg a "$ACC" '.[] | select(.name == $a) | .currencyCode == "JPY"' <<<"$accs" >/dev/null || die "請求先の通貨が円でない"
-echo "OK（請求先は 1 つ・有効）"
+retry accounts || { scrub <"$TMP/err" >&2; die "請求先の一覧を読めない。何も変えていない"; }
+# 請求先がいくつあっても選ばない。プロジェクトに今付いている物だけを、一覧の中のその 1 件で確かめる
+one=$(jq -ce --arg a "$ACC" 'if type == "array" then [.[] | select(.name == $a)] else error end' "$TMP/accs" 2>/dev/null) || die "請求先の一覧を判定できない。何も変えていない"
+case "$(jq length <<<"$one")" in 1) ;; 0) die "請求先: 付いている物が一覧に見えない（ログイン中のアカウントに権限が無い）。何も変えていない" ;; *) die "請求先: 一覧に同じ物が重なっている。何も変えていない" ;; esac
+jq -e '.[0].open == true' <<<"$one" >/dev/null || die "請求先: 付いている物が閉じている。何も変えていない"
+jq -e '.billingEnabled == true' <<<"$b" >/dev/null || die "請求先: 付いているが、このプロジェクトの課金が無効（billingEnabled が偽）。何も変えていない"
+jq -e '.[0].currencyCode == "JPY"' <<<"$one" >/dev/null || die "請求先: 付いている物の通貨が円でない。何も変えていない"
+now() { local x; x=$(info) && jq -e --arg a "$ACC" 'type == "object" and .billingAccountName == $a and .billingEnabled == true' <<<"$x" >/dev/null 2>&1; }
+still() { retry now; }   # 下見で決めた請求先のままか（読めないときも「そのまま」とみなさない）
+echo "OK（付いている請求先をそのまま使う。開いている・円・課金が有効）"
 
 say "予算の通知（月 ${YEN} 円・50%/90%/100%。通知だけで、課金は止めない）"
 # ここからは変更する
 gcloud services enable "$CAPI" "$BAPI" >/dev/null 2>"$TMP/err" || { scrub <"$TMP/err" >&2; die "予算の API を有効にできない"; }
-list() { gcloud billing budgets list --billing-account="$A" --format=json >"$TMP/budgets" 2>"$TMP/err" && jq -e 'type == "array"' "$TMP/budgets" >/dev/null; }
+list() { gcloud billing budgets list --billing-project="$PROJECT_ID" --billing-account="$A" --format=json >"$TMP/budgets" 2>"$TMP/err" && jq -e 'type == "array"' "$TMP/budgets" >/dev/null; }
 retry list || retry list || { scrub <"$TMP/err" >&2; die "予算の一覧を読めない（0 件とはみなさない）"; }
 # 同じ中身か: このプロジェクトだけ・月 1,000 円・クレジットを引く前の額・通知が切られていない・しきい値 3 つ
 SAME='def same: ((.budgetFilter.projects // []) as $p | ($p | length) == 1 and ($p[0] == "projects/\($n)" or $p[0] == "projects/\($i)"))
@@ -79,15 +85,17 @@ if [ "$good" -ge 1 ]; then echo "同じ予算がもうあるので作らない";
 elif [ -e "$TRIED" ]; then
   die "前回の作成の結果がまだ分からない（予算の一覧に出ない）。重複を避けて、自動では作らない"
 else
+  still || die "請求先が下見のときと変わったか、読み直せない（予算は作らない）"
   : >"$TRIED" || die "印を置けない"
   # 作成は 1 回だけ。返事が失われても作り直さず、一覧で確かめる
-  gcloud billing budgets create --billing-account="$A" --display-name="$BUDGET" --budget-amount="${YEN}JPY" \
+  gcloud billing budgets create --billing-project="$PROJECT_ID" --billing-account="$A" --display-name="$BUDGET" --budget-amount="${YEN}JPY" \
     --filter-projects="projects/${PROJECT_ID}" --calendar-period=month --credit-types-treatment=exclude-all-credits \
-    --threshold-rule=percent=0.5 --threshold-rule=percent=0.9 --threshold-rule=percent=1.0 >/dev/null 2>"$TMP/create" || { echo "（作成の返事が失敗。一覧で確かめる）"; grep -qE "PERMISSION_DENIED|INVALID_ARGUMENT|does not have permission" "$TMP/create" && rm -f "$HOME/.compute-c1.budget-tried"; }
+    --threshold-rule=percent=0.5 --threshold-rule=percent=0.9 --threshold-rule=percent=1.0 >/dev/null 2>"$TMP/create" || { echo "（作成の返事が失敗。一覧で確かめる）"; grep -qE "PERMISSION_DENIED|INVALID_ARGUMENT|RESOURCE_EXHAUSTED|UNAUTHENTICATED|does not have permission|unrecognized arguments" "$TMP/create" && rm -f "$HOME/.compute-c1.budget-tried"; }
   made() { list && good=$(Q '[.[] | select(same and .displayName == $d)] | length') && [ "$good" -eq 1 ]; }
-  retry made || { scrub <"$TMP/create" >&2; die "予算を確かめられない（ここまでで止める。同じ 1 行を流し直してよい）"; }
+  retry made || { scrub <"$TMP/create" >&2; die "予算を確かめられない（ここまでで止める。流し直すと一覧を見直し、出ていれば続き、結果が分からないままなら作らずに止まる）"; }
   rm -f "$HOME/.compute-c1.budget-tried"; echo "作った"
 fi
+still || die "請求先が下見のときと変わったか、読み直せない（部品は作らない。作った予算の通知は前の請求先に残る）"
 budget=ok
 
 old_worker() {   # 既存の Worker VM の部品の検査 R1〜R6（読むだけ。setup-gcp.sh の読み返しと同じ条件）
@@ -111,10 +119,12 @@ say "既存の Worker VM の検査（前）"; before=$(old_worker); echo "$befor
 [ "$(grep -c ' ok$' <<<"$before")" -eq 6 ] || die "既存の部品が今の時点で合格しない（計算用の部品は作らない）"
 
 say "計算用の部品"
-setup() { bash "$HERE/setup-compute.sh" "$PROJECT_ID" -y 2>&1 </dev/null | tee "$TMP/setup" | sed -u -e '/^  画面: /d' -e '/^== 予算の通知/d' -e '/PM に渡す/d' | scrub; return "${PIPESTATUS[0]}"; }
+setup() { GH_JSON_FILE="$TMP/gh" bash "$HERE/setup-compute.sh" "$PROJECT_ID" -y 2>&1 </dev/null | tee "$TMP/setup" | sed -u -e '/PM に渡す/d' | scrub; return "${PIPESTATUS[0]}"; }
 setup; rc=$?
-if [ "$rc" -ne 0 ]; then echo "（反映待ちかもしれないので、少し置いて 1 回だけ流し直す）"; sleep $((WAIT * 5)); setup; rc=$?; fi
+if [ "$rc" -ne 0 ] && still; then echo "（反映待ちかもしれないので、少し置いて 1 回だけ流し直す）"; sleep $((WAIT * 5)); setup; rc=$?; fi
 say "既存の Worker VM の検査（後）"; after=$(old_worker); echo "$after"
+
+still || { budget=moved; echo "（請求先が途中で変わったか、読み直せない。予算は不合格として記録する）"; }
 
 say "読み返しを非公開のバケットに置く"
 G() { local o; if o=$(gcloud "$@" --format=json 2>/dev/null) && jq -e 'type == "object"' <<<"$o" >/dev/null 2>&1; then printf '%s' "$o"; else echo null; fi; }
@@ -146,6 +156,6 @@ DEST="gs://${BUCKET}/out/c1-readback/$(jq -r '.at | gsub("[-:]"; "")' "$TMP/repo
 sent=0; [ "$made_report" -eq 0 ] && retry gcloud storage cp "$TMP/report.json" "$DEST" >/dev/null 2>&1 && sent=1
 
 echo
-if [ "$rc" -eq 0 ] && [ "$(grep -c ' ok$' <<<"$after")" -eq 6 ] && [ "$sent" -eq 1 ]; then echo "■ 終わり。画面は閉じてよい（貼り戻しは要らない。合否は AI が読み返す）"; exit 0; fi
+if [ "$rc" -eq 0 ] && [ "$budget" = ok ] && [ "$(grep -c ' ok$' <<<"$after")" -eq 6 ] && [ "$sent" -eq 1 ]; then echo "■ 終わり。画面は閉じてよい（貼り戻しは要らない。合否は AI が読み返す）"; exit 0; fi
 [ "$sent" -eq 1 ] && echo "■ 一部が不合格。記録は置いたので、貼り戻しは要らない" || echo "■ 記録を置けなかった。同じ 1 行をもう一度流す"
 exit 1

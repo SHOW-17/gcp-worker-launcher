@@ -44,7 +44,7 @@ grep -q 'PRIVATE KEY' "$CERT" && die "lightsail-cert.pem に秘密鍵が入っ�
 echo "プロジェクト ${PROJECT_ID} に、バケット ${BUCKET}・SA 3 つ・カスタムロール 6 つ・プール ${POOL} を作る"
 if [ "$YES" -ne 1 ]; then printf 'よければ Enter、やめるなら Ctrl+C: '; read -r _ </dev/tty || die "確認を読めなかった"; fi
 
-GH_JSON=$(curl -fsS "https://api.github.com/repos/${GH_REPO}") || die "GitHub を読めない"
+GH_JSON=$(if [ -n "${GH_JSON_FILE:-}" ]; then cat "$GH_JSON_FILE"; else curl -fsS --retry 3 "https://api.github.com/repos/${GH_REPO}"; fi) || die "GitHub を読めない"
 REPO_ID=$(printf '%s' "$GH_JSON" | jq -r .id)
 [ "$(printf '%s' "$GH_JSON" | jq -r .owner.id)" = "$OWNER_ID_EXPECTED" ] || die "持ち主の数値 ID が想定と違う"
 case "$REPO_ID" in ''|*[!0-9]*) die "リポの数値 ID が取れない" ;; esac
@@ -140,9 +140,6 @@ for n in "$RUNTIME" "$CLIENT"; do
   ck "K10-${n}にプロジェクトの権限なし" "$(count gcloud projects get-iam-policy "$PROJECT_ID" --flatten='bindings[].members' --filter="bindings.members:serviceAccount:$(sa "$n")" --format='value(bindings.role)')" 0
 done
 
-say "予算の通知（通知は課金を止めない。失敗しても画面で作れる）"
-ACC=$(gcloud billing projects describe "$PROJECT_ID" --format='value(billingAccountName)' 2>/dev/null | sed 's#.*/##')
-echo "  画面: https://console.cloud.google.com/billing/${ACC}/budgets → 予算を作成 → 1,000 円・50%/90%/100%"
 echo
 [ "$fails" -eq 0 ] && echo "■ 合格。bucket=${BUCKET} project_number=${PROJECT_NUMBER}" || echo "■ 不合格 ${fails} 件。出力を全部 PM に渡す"
 [ "$fails" -eq 0 ]
