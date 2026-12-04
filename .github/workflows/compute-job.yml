@@ -1,0 +1,135 @@
+# 【案・未導入】C1 で SHOW-17/gcp-worker-launcher の .github/workflows/compute-job.yml に置く（このリポの .github には置かない）。
+# 計算だけの VM を作る・消す・期限を過ぎた取り残しをまとめて消す（sweep）・1 台も無いか見る（empty）。入力は公開ログに出てよい物だけ（Job ID・run・SHA-256・種類・照合用の乱数）。
+# vm_startup.sh と vm_runner.py は同じリポの compute/ に置く（VM には metadata で渡す。VM に GitHub の認証は無い）。
+name: compute-job
+run-name: ${{ inputs.action }} gcp-compute-${{ inputs.job }}-${{ inputs.run }} ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      action: { type: choice, options: [create, delete, sweep, empty], required: true }
+      job: { type: string, required: true }
+      run: { type: string, required: true }
+      sha256: { type: string, required: true }
+      kind: { type: choice, options: [pytest, shots], required: true }
+      tag: { type: string, required: true }
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:            # 同じ VM の create と delete を順に流す（delete は create の後に必ず走る）
+  group: gcp-compute-${{ inputs.job }}-${{ inputs.run }}
+  cancel-in-progress: false
+
+env:
+  PROJECT_ID: hq-worker
+  PROJECT_NUMBER: "176582849341"
+  ZONE: us-central1-a
+  BUCKET: hq-worker-compute-io      # C1 の setup が出した名前
+  JOB: ${{ inputs.job }}
+  RUN: ${{ inputs.run }}
+  SHA: ${{ inputs.sha256 }}
+  KIND: ${{ inputs.kind }}
+  TAG: ${{ inputs.tag }}
+  # VM の一覧（名前,作成時刻,ゾーン,role）。1 か所でも読めなければ失敗し、「0 台」とは言わない（gcloud の list は一部の失敗を警告だけで済ませうる）
+  LIST_SH: |
+    set -euo pipefail
+    tok=$(gcloud auth print-access-token); [ -n "$tok" ]
+    body=$(printf 'Authorization: Bearer %s\n' "$tok" | curl -sS --fail --max-time 60 -H @- \
+      "https://compute.googleapis.com/compute/v1/projects/${PROJECT_ID}/aggregated/instances?includeAllScopes=true&maxResults=500&returnPartialSuccess=false")
+    printf '%s' "$body" | jq -rn --arg z "zones/${ZONE}" '
+      input | if .kind != "compute#instanceAggregatedList" or .error != null or .warning != null or (.nextPageToken // "") != ""
+         or ((.unreachables // []) | length) > 0 or (.items | type) != "object" or (.items | has($z) | not)
+         or any(.items[]; (.warning.code // "NO_RESULTS_ON_PAGE") != "NO_RESULTS_ON_PAGE")
+         or any(.items | to_entries[]; (.key | startswith("zones/")) and (.value.instances == null) and (.value.warning == null))
+      then error("一覧が揃っていない") else .items[].instances[]? | [.name, .creationTimestamp, (.zone | split("/") | last), (.labels.role // "")] | join(",") end'
+
+jobs:
+  vm:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # 作る側は全 Job で 1 本ずつ（台数を数えてから作るまでの間に、別の Job が割り込まない）。待ちが重なると古い待ちは取り消される＝作られない側に倒れる。
+    # 消す側は VM ごと（取り消されない）
+    concurrency:
+      group: ${{ inputs.action == 'create' && 'gcp-compute-create' || (inputs.action == 'sweep' || inputs.action == 'empty') && format('gcp-compute-{0}', inputs.action) || format('gcp-compute-delete-{0}-{1}', inputs.job, inputs.run) }}
+      cancel-in-progress: false
+    steps:
+      - name: 入力の形を確かめる（合わなければ何もしない）
+        run: |
+          set -euo pipefail
+          # && でつなぐと途中の不一致で set -e が効かず先へ進むので、1 つずつ止める（改行を含む値もここで落ちる）
+          [[ "$JOB" =~ ^j-[0-9]{4,6}$ ]] || exit 1
+          [[ "$RUN" =~ ^[1-9][0-9]{0,3}$ ]] || exit 1
+          [[ "$SHA" =~ ^[0-9a-f]{64}$ ]] || exit 1
+          [[ "$TAG" =~ ^[0-9a-f]{32}$ ]] || exit 1
+          echo "VM_NAME=gcp-compute-${JOB}-${RUN}" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: inputs.action == 'create'
+        with: { persist-credentials: false }
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: projects/${{ env.PROJECT_NUMBER }}/locations/global/workloadIdentityPools/github-compute/providers/compute-main
+          service_account: compute-launcher@${{ env.PROJECT_ID }}.iam.gserviceaccount.com
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: VM を作る（同時 2 台・60 分で自動削除）
+        if: inputs.action == 'create'
+        run: |
+          set -euo pipefail
+          rows=$(bash -c "$LIST_SH")
+          n=$(awk -F, '$4 == "gcp-compute" { n++ } END { print n + 0 }' <<< "$rows")
+          [ "$n" -lt 2 ] || { echo "::error::計算用の VM がすでに ${n} 台ある"; exit 1; }
+          gcloud compute instances create "$VM_NAME" --project="$PROJECT_ID" --zone="$ZONE" \
+            --machine-type=e2-standard-2 --max-run-duration=60m --instance-termination-action=DELETE \
+            --service-account="compute-runtime@${PROJECT_ID}.iam.gserviceaccount.com" \
+            --scopes=https://www.googleapis.com/auth/devstorage.read_write \
+            --image-family=ubuntu-2204-lts --image-project=ubuntu-os-cloud \
+            --boot-disk-size=30GB --boot-disk-type=pd-balanced --shielded-secure-boot --labels=role=gcp-compute \
+            --metadata="enable-oslogin=TRUE,block-project-ssh-keys=TRUE,hq-job=${JOB},hq-run=${RUN},hq-sha256=${SHA},hq-kind=${KIND},hq-bucket=${BUCKET}" \
+            --metadata-from-file=startup-script=compute/vm_startup.sh,hq-runner=compute/vm_runner.py \
+            --format="yaml(name,scheduling.maxRunDuration,scheduling.instanceTerminationAction)"
+
+      - name: VM を消し、一覧から消えたのを確かめる（確かめられなければ失敗）
+        if: inputs.action == 'delete'
+        run: |
+          set -euo pipefail
+          [[ "$VM_NAME" =~ ^gcp-compute-j-[0-9]{4,6}-[1-9][0-9]{0,3}$ ]] || exit 1
+          rows=$(bash -c "$LIST_SH")
+          left=$(awk -F, -v n="$VM_NAME" '$1 == n' <<< "$rows")
+          ours=$(awk -F, -v n="$VM_NAME" '$1 == n && $4 == "gcp-compute"' <<< "$rows")
+          [ "$left" = "$ours" ] || { echo "::error::同じ名前の、計算用の印が無い VM がある（消さない）"; exit 1; }
+          [ -z "$left" ] || gcloud compute instances delete "$VM_NAME" --project="$PROJECT_ID" --zone="$ZONE" --delete-disks=all --quiet
+          rows=$(bash -c "$LIST_SH")
+          left=$(awk -F, -v n="$VM_NAME" '$1 == n' <<< "$rows")
+          [ -z "$left" ]
+
+      - name: 70 分より前に作られた計算用の VM を全部消し、残っていないのを確かめる（台帳に無い物も。確かめられなければ失敗）
+        if: inputs.action == 'sweep'
+        run: |
+          set -euo pipefail
+          cut=$(date -u -d '-70 min' +%s)
+          old() {
+            local rows name at zone t
+            rows=$(bash -c "$LIST_SH") || return 1   # $( ) の中では set -e が効かない
+            while IFS=, read -r name at zone role; do
+              [ "$role" = gcp-compute ] || continue
+              t=$(date -u -d "$at" +%s) || return 1   # 読めない日付なら失敗にする（残っていないとは言わない）
+              if [ "$t" -lt "$cut" ]; then echo "$name $zone"; fi
+            done <<< "$rows"
+          }
+          left=$(old)
+          while read -r name zone; do   # 1 台消せなくても残りを試す。消せずに残れば、下の数え直しで失敗になる
+            [ -z "$name" ] || gcloud compute instances delete "$name" --project="$PROJECT_ID" --zone="$zone" --delete-disks=all --quiet </dev/null || echo "::warning::消せなかった: $name"
+          done <<< "$left"
+          left=$(old)
+          [ -z "$left" ]
+
+      - name: 計算用の VM が 1 台も無いのを確かめる（消さない。確かめられなければ失敗）
+        if: inputs.action == 'empty'
+        run: |
+          set -euo pipefail
+          rows=$(bash -c "$LIST_SH")
+          left=$(awk -F, '$4 == "gcp-compute" { print $1 }' <<< "$rows")
+          [ -z "$left" ] || { echo "::error::計算用の VM が残っている"; printf '%s\n' "$left"; exit 1; }
