@@ -23,12 +23,14 @@ GCP Worker の VM を作る・消すだけの workflow。秘密は置いてい�
 
 ## 計算用（`compute/`・`compute-job.yml`）
 
-Worker VM とは別のプール・SA・ロールを使う、計算だけの VM の workflow と準備。秘密は置いていません（`lightsail-cert.pem` は公開の証明書）。
+Worker VM とは別のプール・SA・ロールを使う、計算だけの VM の workflow と準備。秘密は置いていません（`lightsail-jwks.json` と `docs/lightsail/` は公開鍵と、その発行元の公開情報）。
 
 | ファイル | 中身 |
 |---|---|
 | `compute/c1.sh` | Cloud Shell の 1 行から呼ぶ。下見 → 予算の通知 → `setup-compute.sh` → 読み返し。質問はしない。VM は作らない |
 | `compute/setup-compute.sh` | 計算用の部品を作り、読み返す |
 | `compute/vm_startup.sh`・`vm_runner.py` | 計算用 VM の中で動く物 |
+| `compute/lightsail-jwks.json` | 計算用の部品を使う側（Lightsail）の公開鍵 1 本。Workload Identity の入口に直接登録する（サービスアカウントの鍵は作らない） |
+| `docs/lightsail/`・`docs/.nojekyll` | 同じ公開鍵の発行元の情報（`.well-known/openid-configuration`・`jwks.json`）。GitHub Pages（main の `/docs`）を有効にしたときだけ配られる。今は無効 |
 
 予算は**通知だけ**で、課金を止める機能ではありません。同じ予算があれば作りません。予算は、このプロジェクトに付いている請求先にだけ、このプロジェクトだけを対象に作ります（請求先がいくつあっても選びません）。プロジェクトが想定と違うとき・付いている請求先が無い／閉じている／見えない／円でない／課金が無効／途中で変わったときは止まります。

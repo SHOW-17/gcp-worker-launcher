@@ -18,9 +18,11 @@ scrub() { sed -u -E 's/[0-9A-Fa-f]{6}-[0-9A-Fa-f]{6}-[0-9A-Fa-f]{6}/[請求先]/
 die() { printf '\n[中止] %s\n' "$*" >&2; exit 1; }
 retry() { local i; for i in 1 2 3 4 5 6; do "$@" && return 0; sleep "$WAIT"; done; return 1; }
 
-for c in gcloud jq curl flock openssl; do command -v "$c" >/dev/null || die "$c が無い"; done
+for c in gcloud jq curl flock; do command -v "$c" >/dev/null || die "$c が無い"; done
 exec 9>"${HOME}/.compute-c1.lock"; flock -n 9 || die "別の実行が動いている"
-openssl x509 -in "$HERE/lightsail-cert.pem" -noout 2>/dev/null && ! grep -q 'PRIVATE KEY' "$HERE/lightsail-cert.pem" || die "公開の証明書が無いか壊れている"
+# 入口に登録する公開鍵（Lightsail の鍵から作った JWKS）。秘密の部分が入っていたら何もしない
+jq -e '(.keys | length) == 1 and ([.keys[0] | keys[] | select(. == "d" or . == "p" or . == "q" or . == "dp" or . == "dq" or . == "qi" or . == "oth")] | length) == 0' "$HERE/lightsail-jwks.json" >/dev/null 2>&1 \
+  && ! grep -q 'PRIVATE KEY' "$HERE/lightsail-jwks.json" || die "公開鍵（lightsail-jwks.json）が無いか壊れている"
 [ -s "$HERE/setup-compute.sh" ] || die "setup-compute.sh が無い"
 curl -fsS --retry 3 "https://api.github.com/repos/SHOW-17/gcp-worker-launcher" >"$TMP/gh" 2>/dev/null; jq -e --arg i "$REPO_ID" '(.id | tostring) == $i and .owner.id == 220997719' "$TMP/gh" >/dev/null 2>&1 || die "GitHub を読めないか、リポが想定と違う（時間を置いて同じ 1 行を流し直してよい）"
 
@@ -121,7 +123,8 @@ say "既存の Worker VM の検査（前）"; before=$(old_worker); echo "$befor
 say "計算用の部品"
 setup() { GH_JSON_FILE="$TMP/gh" bash "$HERE/setup-compute.sh" "$PROJECT_ID" -y 2>&1 </dev/null | tee "$TMP/setup" | sed -u -e '/PM に渡す/d' | scrub; return "${PIPESTATUS[0]}"; }
 setup; rc=$?
-if [ "$rc" -ne 0 ] && still; then echo "（反映待ちかもしれないので、少し置いて 1 回だけ流し直す）"; sleep $((WAIT * 5)); setup; rc=$?; fi
+# 組織ポリシーで断られたときは、流し直しても通らないので繰り返さない
+if [ "$rc" -ne 0 ] && ! grep -q '流し直しても通らない' "$TMP/setup" && still; then echo "（反映待ちかもしれないので、少し置いて 1 回だけ流し直す）"; sleep $((WAIT * 5)); setup; rc=$?; fi
 say "既存の Worker VM の検査（後）"; after=$(old_worker); echo "$after"
 
 still || { budget=moved; echo "（請求先が途中で変わったか、読み直せない。予算は不合格として記録する）"; }
@@ -130,32 +133,37 @@ say "読み返しを非公開のバケットに置く"
 G() { local o; if o=$(gcloud "$@" --format=json 2>/dev/null) && jq -e 'type == "object"' <<<"$o" >/dev/null 2>&1; then printf '%s' "$o"; else echo null; fi; }
 bk=$(G storage buckets describe "gs://${BUCKET}" --raw); iam=$(G storage buckets get-iam-policy "gs://${BUCKET}")
 pv=$(G iam workload-identity-pools providers describe compute-main --location=global --workload-identity-pool=github-compute)
+lp=$(G iam workload-identity-pools providers describe lightsail-main --location=global --workload-identity-pool=lightsail-compute)
+LSUB="principal://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/lightsail-compute/subject/hq-lightsail-compute"
 arr() { local o; if o=$("$@" 2>/dev/null); then jq -Rsc 'split("\n") | map(select(. != ""))' <<<"$o"; else echo null; fi; }   # 読めなければ null（空とみなさない）
 keys() { arr gcloud iam service-accounts keys list --iam-account="$1@${PROJECT_ID}.iam.gserviceaccount.com" --managed-by=user --format='value(name.basename())'; }
 prole() { arr gcloud projects get-iam-policy "$PROJECT_ID" --flatten='bindings[].members' --filter="bindings.members:serviceAccount:$1@${PROJECT_ID}.iam.gserviceaccount.com" --format='value(bindings.role)'; }
 role() { G iam roles describe "$1" --project="$PROJECT_ID" | jq -c 'if . == null then null else {stage, deleted: (.deleted == true), perms: ((.includedPermissions // []) | sort)} end'; }
-sa_iam() { G iam service-accounts get-iam-policy "$1@${PROJECT_ID}.iam.gserviceaccount.com" | jq -c --arg l "serviceAccount:compute-launcher@${PROJECT_ID}.iam.gserviceaccount.com" --arg w "principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/github-compute/attribute.repository_id/${REPO_ID}" \
-  'if . == null then null else [.bindings[]? | .role as $r | .condition.expression as $c | .members[] | {role: $r, condition: $c, member: (if . == $l then "launcher" elif . == $w then "github" else "other" end)}] end'; }   # 決めた相手以外は other とだけ残す
-provs() { arr gcloud iam workload-identity-pools providers list --location=global --workload-identity-pool=github-compute --format='value(name.basename())'; }   # 別の入口が足されていないか
+sa_iam() { G iam service-accounts get-iam-policy "$1@${PROJECT_ID}.iam.gserviceaccount.com" | jq -c --arg l "serviceAccount:compute-launcher@${PROJECT_ID}.iam.gserviceaccount.com" --arg w "principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/github-compute/attribute.repository_id/${REPO_ID}" --arg s "$LSUB" \
+  'if . == null then null else [.bindings[]? | .role as $r | .condition.expression as $c | .members[] | {role: $r, condition: $c, member: (if . == $l then "launcher" elif . == $w then "github" elif . == $s then "lightsail" else "other" end)}] end'; }   # 決めた相手以外は other とだけ残す
+provs() { arr gcloud iam workload-identity-pools providers list --location=global --workload-identity-pool="$1" --format='value(name.basename())'; }   # 別の入口が足されていないか
 lrole() { G projects get-iam-policy "$PROJECT_ID" | jq -c --arg m "serviceAccount:compute-launcher@${PROJECT_ID}.iam.gserviceaccount.com" 'if . == null then null else [.bindings[]? | select(any(.members[]; . == $m)) | {role, condition: .condition.expression}] end'; }   # 記録するのは launcher の行だけ
 settled() { [[ "$(lrole | jq length)" == 2 && "$(sa_iam compute-launcher)" == '[{'* && "$(sa_iam compute-runtime)" == '[{'* ]]; }
 retry settled || echo "（付けた権限がまだ読み返しに出ない。そのまま記録する）"
 jq -n --arg at "$(date -u +%FT%TZ)" --argjson rc "$rc" --arg pid "$PROJECT_ID" --arg budget "$budget" --arg before "$before" --arg after "$after" \
   --arg lines "$(grep -E '^  \[(合格|不合格)\] K' "$TMP/setup" | scrub || true)" \
-  --argjson bk "${bk:-null}" --argjson iam "${iam:-null}" --argjson pv "${pv:-null}" \
+  --argjson bk "${bk:-null}" --argjson iam "${iam:-null}" --argjson pv "${pv:-null}" --argjson lp "${lp:-null}" --argjson lps "$(provs lightsail-compute)" \
   --argjson kc "$(keys compute-client)" --argjson kl "$(keys compute-launcher)" --argjson kr "$(keys compute-runtime)" \
   --argjson pc "$(prole compute-client)" --argjson pr "$(prole compute-runtime)" --argjson pl "$(lrole)" \
   --argjson r1 "$(role computeLauncher)" --argjson r6 "$(role computeCommon)" --argjson r2 "$(role computeRead)" --argjson r3 "$(role computeWrite)" --argjson r4 "$(role computeSweep)" --argjson r5 "$(role computeNames)" \
-  --argjson ps "$(provs)" --argjson sl "$(sa_iam compute-launcher)" --argjson sr "$(sa_iam compute-runtime)" --argjson sc "$(sa_iam compute-client)" \
+  --argjson ps "$(provs github-compute)" --argjson sl "$(sa_iam compute-launcher)" --argjson sr "$(sa_iam compute-runtime)" --argjson sc "$(sa_iam compute-client)" \
   '{v: 1, at: $at, project: $pid, setup_rc: $rc, budget: $budget, worker_before: $before, worker_after: $after, setup_lines: $lines,
     bucket: ($bk | {pap: .iamConfiguration.publicAccessPrevention, ubla: .iamConfiguration.uniformBucketLevelAccess.enabled, lifecycle: .lifecycle, soft: .softDeletePolicy.retentionDurationSeconds, retention: .retentionPolicy, versioning: .versioning.enabled}),
     iam: [$iam.bindings[]? | .role as $role | .condition.expression as $c | .members[] | {role: $role, condition: $c, member: (if . == "allUsers" or . == "allAuthenticatedUsers" or test("^serviceAccount:compute-(client|runtime|launcher)@") then . elif ((. == "projectOwner:\($pid)" or . == "projectEditor:\($pid)" or . == "projectViewer:\($pid)") and ($role | startswith("roles/storage.legacy"))) then "default" else "other" end)}], iam_read: ($iam != null),
-    provider: ($pv | {state, disabled, audiences: .oidc.allowedAudiences, attributeCondition, issuer: .oidc.issuerUri, mapping: .attributeMapping}), providers: $ps, keys: {client: $kc, launcher: $kl, runtime: $kr}, project_roles: {client: $pc, runtime: $pr, launcher: $pl},
+    provider: ($pv | {state, disabled, audiences: .oidc.allowedAudiences, attributeCondition, issuer: .oidc.issuerUri, mapping: .attributeMapping}), providers: $ps,
+    lightsail: ($lp | if . == null then null else {state, disabled, issuer: .oidc.issuerUri, mapping: .attributeMapping, attributeCondition, audiences: .oidc.allowedAudiences,
+      jwks: ((.oidc.jwksJson // "{}") | try (fromjson | [.keys[]? | {kid, kty, alg, n, e}]) catch null)} end), lightsail_providers: $lps, keys: {client: $kc, launcher: $kl, runtime: $kr}, project_roles: {client: $pc, runtime: $pr, launcher: $pl},
     roles: {computeLauncher: $r1, computeCommon: $r6, computeRead: $r2, computeWrite: $r3, computeSweep: $r4, computeNames: $r5}, sa_iam: {launcher: $sl, runtime: $sr, client: $sc}}' >"$TMP/report.json"; made_report=$?
 DEST="gs://${BUCKET}/out/c1-readback/$(jq -r '.at | gsub("[-:]"; "")' "$TMP/report.json" 2>/dev/null).json"
 sent=0; [ "$made_report" -eq 0 ] && retry gcloud storage cp "$TMP/report.json" "$DEST" >/dev/null 2>&1 && sent=1
 
 echo
 if [ "$rc" -eq 0 ] && [ "$budget" = ok ] && [ "$(grep -c ' ok$' <<<"$after")" -eq 6 ] && [ "$sent" -eq 1 ]; then echo "■ 終わり。画面は閉じてよい（貼り戻しは要らない。合否は AI が読み返す）"; exit 0; fi
+why=$(grep -h '^\[中止\]' "$TMP/setup" 2>/dev/null | tail -1 | scrub); [ -n "$why" ] && echo "■ 計算用の部品: ${why}"
 [ "$sent" -eq 1 ] && echo "■ 一部が不合格。記録は置いたので、貼り戻しは要らない" || echo "■ 記録を置けなかった。同じ 1 行をもう一度流す"
 exit 1

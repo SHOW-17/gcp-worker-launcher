@@ -2,7 +2,8 @@
 # 【案・未実行】C1: 計算用の部品を作り、読み返して合否を出す。Cloud Shell で SHOW が流す。何度流しても壊れない。
 #   bash compute/setup-compute.sh [PROJECT_ID] [-y] [--check]   （--check は、起動用 SA に想定外の権限が残っていないか見るだけ）
 # 既存の Worker VM 用の部品（github-launcher・vm-launcher・vmLauncher）には触れない。別のプール・別の SA・別のロールを作る。
-# VM は作らない。秘密鍵はこの画面に出ない（Lightsail で作った鍵の「公開の証明書」lightsail-cert.pem だけを登録する）。
+# VM は作らない。SA の鍵は作らない・登録しない（組織ポリシー iam.disableServiceAccountKeyUpload を守る）。
+# Lightsail は自分の鍵で短命の JWT を署名し、STS で交換して compute-client を借りる。登録するのは公開鍵（lightsail-jwks.json）だけ。
 set -uo pipefail
 
 GH_REPO="SHOW-17/gcp-worker-launcher"
@@ -13,14 +14,24 @@ PROVIDER="compute-main"
 LAUNCHER="compute-launcher"     # Actions だけが使う（VM を作る・消す）
 RUNTIME="compute-runtime"       # VM だけが使う（in/ を読む・out/ に新しく置く）
 CLIENT="compute-client"         # Lightsail だけが使う（in/ に新しく置く・out/ を読む・両方消す）
+LPOOL="lightsail-compute"       # Lightsail 用のプール（GitHub 用の github-compute とは分ける）
+LPROVIDER="lightsail-main"
+ISSUER="https://show-17.github.io/gcp-worker-launcher/lightsail"   # JWT の iss。公開鍵は入口に直接登録するので、この URL からは取りに行かない想定（未確認）。要ると分かったら Pages（main の /docs）を有効にすると docs/lightsail/ が配られる
+LSUB="hq-lightsail-compute"      # JWT の sub。これ以外は入口で断る
 LOCATION="us-central1"
-CERT="$(cd "$(dirname "$0")" && pwd)/lightsail-cert.pem"
+JWKS="$(cd "$(dirname "$0")" && pwd)/lightsail-jwks.json"
 LAUNCH_PERMS="compute.instances.create,compute.instances.delete,compute.instances.get,compute.instances.setLabels,compute.instances.setMetadata,compute.instances.setServiceAccount,compute.disks.create,compute.disks.delete"   # VM とディスク（条件付き）
 COMMON_PERMS="compute.instances.list,compute.subnetworks.use,compute.subnetworks.useExternalIp,compute.zoneOperations.get"   # 名前で絞れない物（条件なし）
 
 say() { printf '\n== %s\n' "$*"; }
-die() { printf '\n[中止] %s\n' "$*" >&2; exit 1; }
-retry() { local i; for i in 1 2 3 4 5 6; do "$@" >/dev/null && return 0; sleep "${RETRY_SLEEP:-10}"; done; return 1; }
+ERRLOG=$(mktemp); trap 'rm -f "$ERRLOG"' EXIT   # この実行の gcloud のエラーだけを残す（組織ポリシーで断られたかを見分ける）
+die() {   # 組織ポリシーで断られていたら、そう書く（流し直しても通らない。c1.sh はこの語を見て自動の流し直しをしない）
+  local c; c=$(grep -ohE 'constraints/[A-Za-z0-9._]+' "$ERRLOG" 2>/dev/null | head -1)
+  if [ -n "$c" ]; then printf '\n[中止] %s — 組織ポリシー（%s）で断られた。流し直しても通らない\n' "$*" "$c" >&2; else printf '\n[中止] %s\n' "$*" >&2; fi
+  exit 1
+}
+E() { local f rc; f=$(mktemp); "$@" 2>"$f"; rc=$?; cat "$f" >&2; cat "$f" >>"$ERRLOG"; rm -f "$f"; return "$rc"; }
+retry() { local i; for i in 1 2 3 4 5 6; do E "$@" >/dev/null && return 0; sleep "${RETRY_SLEEP:-10}"; done; return 1; }
 
 PROJECT_ID=""; YES=0; CHECK=0
 for a in "$@"; do case "$a" in -y|--yes) YES=1 ;; --check) CHECK=1 ;; -*) die "知らないオプション: $a" ;; *) PROJECT_ID="$a" ;; esac; done
@@ -38,10 +49,24 @@ gcloud projects get-iam-policy "$PROJECT_ID" --format=json 2>/dev/null | jq -e -
   '(type == "object" and (.bindings | type) == "array") and ([.bindings[] | select(any(.members[]?; . == $m))]
     | all(.[]; (.role == $r + "computeLauncher" and .condition == $c[0]) or (.role == $r + "computeCommon" and .condition == null)))' >/dev/null \
   || die "起動用 SA に直接付いた想定外の権限が残っているか、権限を読めない。何も変えていない"
+# 何も書く前に: 入口の発行元を絞る組織ポリシーが、Lightsail の発行元を拒まないか（拒むなら流し直しても通らない）
+NOT_ISSUER='map(sub("^is:"; "")) | index($u) == null'
+pol=$(gcloud resource-manager org-policies describe iam.workloadIdentityPoolProviders --project="$PROJECT_ID" --effective --format=json 2>/dev/null) \
+  || die "組織ポリシー（iam.workloadIdentityPoolProviders）を読めない。何も変えていない"
+jq -e --arg u "$ISSUER" "(.listPolicy // {}) as \$l | (\$l.allValues // \"\") != \"DENY\" and (((\$l.allowedValues // []) | length) == 0 or (\$l.allowedValues | $NOT_ISSUER | not)) and ((\$l.deniedValues // []) | $NOT_ISSUER)" <<<"$pol" >/dev/null \
+  || die "組織ポリシー iam.workloadIdentityPoolProviders が Lightsail の発行元を許していない（流し直しても通らない）。何も変えていない"
+if pol=$(gcloud org-policies describe iam.managed.workloadIdentityPoolProviders --project="$PROJECT_ID" --effective --format=json 2>/dev/null); then
+  # 条件付きのルール（タグ等で効く範囲を絞った物）はここでは評価できない。確定で拒むのは条件の無いルールだけ
+  jq -e '[.spec.rules[]? | select(.condition != null)] | length > 0' <<<"$pol" >/dev/null 2>&1 \
+    && echo "（組織ポリシー iam.managed.workloadIdentityPoolProviders に条件付きのルールがある。条件は未確認のまま進み、入口を作るときに断られたらそこで止まる）"
+  jq -e --arg u "$ISSUER" "[.spec.rules[]? | select(.condition == null) | select(.denyAll == true or (((.values.allowedValues // []) | length) > 0 and (.values.allowedValues | $NOT_ISSUER)) or ((.values.deniedValues // []) | $NOT_ISSUER | not))] | length == 0" <<<"$pol" >/dev/null \
+    || die "組織ポリシー iam.managed.workloadIdentityPoolProviders が Lightsail の発行元を許していない（流し直しても通らない）。何も変えていない"
+else echo "（組織ポリシー iam.managed.workloadIdentityPoolProviders は読めなかった。未確認のまま進み、入口を作るときに断られたらそこで止まる）"; fi
 [ "$CHECK" -eq 0 ] || exit 0
-[ -s "$CERT" ] || die "lightsail-cert.pem が無い（先に Lightsail で make_key.py を流す）"
-grep -q 'PRIVATE KEY' "$CERT" && die "lightsail-cert.pem に秘密鍵が入っている。登録しない"
-echo "プロジェクト ${PROJECT_ID} に、バケット ${BUCKET}・SA 3 つ・カスタムロール 6 つ・プール ${POOL} を作る"
+# 公開鍵は 1 本・RSA・秘密の部分（d p q dp dq qi）が無いことを確かめてから使う
+jq -e '(.keys | length) == 1 and (.keys[0] | .kty == "RSA" and .alg == "RS256" and (.kid | type) == "string" and (.n | type) == "string" and ([keys[] | select(. == "d" or . == "p" or . == "q" or . == "dp" or . == "dq" or . == "qi" or . == "oth")] | length) == 0)' "$JWKS" >/dev/null 2>&1 \
+  && ! grep -q 'PRIVATE KEY' "$JWKS" || die "lightsail-jwks.json が無いか、形が違うか、秘密の部分が入っている。登録しない"
+echo "プロジェクト ${PROJECT_ID} に、バケット ${BUCKET}・SA 3 つ・カスタムロール 6 つ・プール ${POOL} と ${LPOOL} を作る"
 if [ "$YES" -ne 1 ]; then printf 'よければ Enter、やめるなら Ctrl+C: '; read -r _ </dev/tty || die "確認を読めなかった"; fi
 
 GH_JSON=$(if [ -n "${GH_JSON_FILE:-}" ]; then cat "$GH_JSON_FILE"; else curl -fsS --retry 3 "https://api.github.com/repos/${GH_REPO}"; fi) || die "GitHub を読めない"
@@ -49,7 +74,7 @@ REPO_ID=$(printf '%s' "$GH_JSON" | jq -r .id)
 [ "$(printf '%s' "$GH_JSON" | jq -r .owner.id)" = "$OWNER_ID_EXPECTED" ] || die "持ち主の数値 ID が想定と違う"
 case "$REPO_ID" in ''|*[!0-9]*) die "リポの数値 ID が取れない" ;; esac
 
-G() { gcloud --project="$PROJECT_ID" "$@"; }
+G() { E gcloud --project="$PROJECT_ID" "$@"; }
 sa() { printf '%s@%s.iam.gserviceaccount.com' "$1" "$PROJECT_ID"; }
 
 say "(1) API"
@@ -104,24 +129,36 @@ say "(5) GitHub（起動用リポの main の compute-job.yml だけ）"
 MAPPING="google.subject=assertion.sub,attribute.repository_id=assertion.repository_id"
 CONDITION="assertion.repository_owner_id=='${OWNER_ID_EXPECTED}' && assertion.repository_id=='${REPO_ID}' && assertion.repository=='${GH_REPO}' && assertion.ref=='refs/heads/main' && assertion.event_name=='workflow_dispatch' && assertion.workflow_ref=='${GH_REPO}/${WORKFLOW_FILE}@refs/heads/main'"
 W="iam workload-identity-pools"
+# 入口が既にあれば update-oidc（流し直しで「既にある」にしない）。消した直後（30 日は同じ名前で作れない）なら戻してから update-oidc
+prov() {
+  local st; verb=create-oidc
+  st=$(G $W providers describe "$2" --location=global --workload-identity-pool="$1" --format='value(state)' 2>/dev/null) || return 0
+  verb=update-oidc
+  [ "$st" != DELETED ] || G $W providers undelete "$2" --location=global --workload-identity-pool="$1" >/dev/null || die "入口 $2 を戻せない"
+}
 G $W describe "$POOL" --location=global >/dev/null 2>&1 || G $W create "$POOL" --location=global || die "プール"
 G $W undelete "$POOL" --location=global >/dev/null 2>&1 || true
-verb=create-oidc; G $W providers describe "$PROVIDER" --location=global --workload-identity-pool="$POOL" >/dev/null 2>&1 && verb=update-oidc
+prov "$POOL" "$PROVIDER"
 G $W providers "$verb" "$PROVIDER" --location=global --workload-identity-pool="$POOL" --issuer-uri="https://token.actions.githubusercontent.com" \
   --attribute-mapping="$MAPPING" --attribute-condition="$CONDITION" || die "プロバイダ"
 PRINCIPAL="principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${POOL}/attribute.repository_id/${REPO_ID}"
 retry gcloud --project="$PROJECT_ID" iam service-accounts add-iam-policy-binding "$(sa "$LAUNCHER")" --role=roles/iam.workloadIdentityUser --member="$PRINCIPAL" || die "紐づけ"
 
-say "(6) Lightsail の鍵（公開の証明書だけ登録。既に 1 本あれば登録しない）"
+say "(6) Lightsail の入口（公開鍵だけを入口に登録。SA の鍵は作らない）"
+G $W describe "$LPOOL" --location=global >/dev/null 2>&1 || G $W create "$LPOOL" --location=global || die "プール（Lightsail）"
+G $W undelete "$LPOOL" --location=global >/dev/null 2>&1 || true
+prov "$LPOOL" "$LPROVIDER"
+G $W providers "$verb" "$LPROVIDER" --location=global --workload-identity-pool="$LPOOL" --issuer-uri="$ISSUER" --jwk-json-path="$JWKS" \
+  --attribute-mapping="google.subject=assertion.sub" --attribute-condition="assertion.sub=='${LSUB}'" || die "入口（Lightsail）"
+LPRINCIPAL="principal://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${LPOOL}/subject/${LSUB}"
+retry gcloud --project="$PROJECT_ID" iam service-accounts add-iam-policy-binding "$(sa "$CLIENT")" --role=roles/iam.workloadIdentityUser --member="$LPRINCIPAL" || die "紐づけ（Lightsail）"
+
+say "読み返し"
 count() { # 行数。読めなければ数に見えない文字を返して失敗する（「0 本」と読まない）
   local out; out=$("$@" 2>/dev/null) || { echo 取得失敗; return 1; }
   if [ -z "$out" ]; then echo 0; else printf '%s\n' "$out" | grep -c .; fi
 }
 keys() { count gcloud --project="$PROJECT_ID" iam service-accounts keys list --iam-account="$(sa "$1")" --managed-by=user --format='value(name)'; }
-have=$(keys "$CLIENT") || die "鍵の一覧を読めない"
-if [ "$have" -ge 1 ]; then echo "あるので飛ばす"; else G iam service-accounts keys upload "$CERT" --iam-account="$(sa "$CLIENT")" || die "鍵の登録"; fi
-
-say "読み返し"
 fails=0
 ck() { if [ "$2" = "$3" ]; then echo "  [合格] $1"; else echo "  [不合格] $1（期待 $3 / 実際 ${2:-無し}）"; fails=$((fails+1)); fi; }
 B=$(G storage buckets describe "gs://${BUCKET}" --raw --format=json 2>/dev/null || echo '{}')
@@ -130,7 +167,9 @@ ck K1b-個別のACLを使わない "$(jq -r '.iamConfiguration.uniformBucketLeve
 ck K2-3日で消す "$(jq -r '[.lifecycle.rule[]? | select(.action.type=="Delete") | .condition.age] | join(",")' <<<"$B")" 3
 ck K3-soft_delete "$(jq -r '.softDeletePolicy.retentionDurationSeconds // "0"' <<<"$B")" 0
 ck K4-保持とバージョン "$(jq -r '(.retentionPolicy != null or (.versioning.enabled // false)) | tostring' <<<"$B")" false
-ck K5-Lightsailの鍵1本 "$(keys "$CLIENT")" 1
+ck K5-送る用SAの鍵0本 "$(keys "$CLIENT")" 0
+LP=$(G $W providers describe "$LPROVIDER" --location=global --workload-identity-pool="$LPOOL" --format=json 2>/dev/null || echo '{}')
+ck K5b-Lightsailの入口 "$(jq -r --slurpfile k "$JWKS" '[.state, .oidc.issuerUri, .attributeCondition, ((.oidc.jwksJson // "{}") | fromjson | .keys | map({kid, n, e})) == ($k[0].keys | map({kid, n, e}))] | map(tostring) | join("|")' <<<"$LP" 2>/dev/null)" "ACTIVE|${ISSUER}|assertion.sub=='${LSUB}'|true"
 ck K6-他のSAの鍵0本 "$(keys "$LAUNCHER")$(keys "$RUNTIME")" 00
 ck K7-GitHubの条件 "$(G $W providers describe "$PROVIDER" --location=global --workload-identity-pool="$POOL" --format='value(attributeCondition)' 2>/dev/null)" "$CONDITION"
 P=$(G storage buckets get-iam-policy "gs://${BUCKET}" --format=json 2>/dev/null || echo '{}')
