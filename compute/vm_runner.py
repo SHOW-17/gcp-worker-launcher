@@ -35,7 +35,7 @@ MAX_INPUT, MAX_TOTAL, MAX_MEMBERS = 100 << 20, 160 << 20, 5000  # 送り手（ap
 MAX_LOG, MAX_SHOT = 4 << 20, 4 << 20
 PIP = ["fastapi==0.141.1", "starlette==1.6.0", "uvicorn==0.52.4", "Jinja2==3.1.6", "PyYAML==6.0.3", "python-multipart==0.0.32",
        "httpx==0.28.1", "pywebpush==2.5.0", "requests==2.34.2", "pytest==9.1.1", "cryptography==50.0.1"]
-SHAPES = {"job": r"j-[0-9]{4,6}", "run": r"[1-9][0-9]{0,3}", "sha256": r"[0-9a-f]{64}", "kind": r"pytest|shots|run|transcribe", "bucket": r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]"}
+SHAPES = {"job": r"j-[0-9]{4,6}", "run": r"[1-9][0-9]{0,3}", "sha256": r"[0-9a-f]{64}", "kind": r"pytest|shots|run", "bucket": r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]"}
 TEST, EXPR = r"app/tests/test_[a-z0-9_]{1,80}\.py", r"[A-Za-z0-9_]+(?: (?:and|or|not|[A-Za-z0-9_]+))*"
 PAGE = r"/[a-z0-9/_-]{0,60}"
 # 自社リポ（j-4990。app/gcp_compute/spec.py の repo_command と同じ形）
@@ -111,6 +111,18 @@ def transcribe_cmd(cmd: dict) -> dict:
             or not isinstance(audio, str) or not re.fullmatch(AUDIO, audio) or type(offset) is not int or not 0 <= offset <= 86400:
         raise ValueError("bad args")
     return {"model": model, "audio": audio, "offset": offset}
+
+
+# workflow の kind（VM の区分）→ その区分の VM で cmd.json が選べる種類（j-5015）。workflow を変えずに種類を足すため、
+# 区分は今の選択肢（pytest・shots・run）のまま、本当の種類は SHA-256 で縛った写しの cmd.json で決める。ここに無い組は流さない
+ROUTES = {"pytest": ("pytest",), "shots": ("shots",), "run": ("run", "transcribe")}
+
+
+def route(vm_kind: str, cmd: dict) -> str:
+    kind = cmd.get("kind")
+    if not isinstance(kind, str) or kind not in ROUTES.get(vm_kind, ()):
+        raise ValueError("kind mismatch")
+    return kind
 
 
 def argv(cmd: dict, kind: str, out: Path, python: str = "/opt/hq/venv/bin/python") -> list[str]:
@@ -394,9 +406,10 @@ def main() -> int:
     side = f"{p['job']}/{p['run']}"
     try:
         cmd = unpack(gcs(p, "GET", f"in/{side}/input.tar.gz"), p["sha256"], WORK)
-        args = argv(cmd, p["kind"], OUT)
+        kind = route(p["kind"], cmd)
+        args = argv(cmd, kind, OUT)
         repo = cmd.get("repo") is True
-        prepare(p["kind"], repo, cmd.get("model", "") if p["kind"] == "transcribe" else "")
+        prepare(kind, repo, cmd.get("model", "") if kind == "transcribe" else "")
         OUT.mkdir(parents=True)
         for path in (WORK, OUT):
             subprocess.run(["chown", "-R", f"{USER}:{USER}", str(path)], check=True)
@@ -412,7 +425,7 @@ def main() -> int:
             fh.seek(max(0, os.fstat(fh.fileno()).st_size - MAX_LOG))
             tail = fh.read(MAX_LOG)
         result = collect(OUT, tail, code)
-        if p["kind"] == "transcribe":  # 録音と結果の写しを、置く前にこの VM の上から消す（ディスクも VM と一緒に消える）
+        if kind == "transcribe":  # 録音と結果の写しを、置く前にこの VM の上から消す（ディスクも VM と一緒に消える）
             shutil.rmtree(WORK, ignore_errors=True)
             shutil.rmtree(OUT, ignore_errors=True)
         gcs(p, "POST", f"out/{side}/result.tar.gz", result)
