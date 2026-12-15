@@ -7,6 +7,9 @@
 自社リポの写し（cmd.json に "repo": true。j-4990）: Node 24 を入れ、流すユーザーが npm ci・pip で依存を取れるよう外向き通信を許す。
 metadata（169.254.0.0/16・fd20:ce::254・fe80::/10。VM の権限＝GCS の書き込みと ID トークン）にはどのモードでも届かせない。
 流すのは決め打ちの /opt/hq/repo.py だけ（npm ci → npm run <script> / pytest / build → serve → 撮影）。任意のシェルは受け取らない。
+
+文字起こし（kind=transcribe。j-5015）: root が faster-whisper とモデル（版を固定）を入れてから、流すユーザーは外向き通信なし（HQ の写しと同じ規則）で
+決め打ちの /opt/hq/transcribe.py だけを流す。録音は結果を置いた後にこの VM の上で消す（ディスクも VM と一緒に消える）。
 """
 from __future__ import annotations
 
@@ -15,6 +18,7 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -39,6 +43,14 @@ REPO_TEST, SCRIPT = r"(?:[A-Za-z0-9_][A-Za-z0-9_-]{0,60}/){0,6}test_[A-Za-z0-9_]
 NODE_MAJOR = 24
 NODE_DIST = f"https://nodejs.org/dist/latest-v{NODE_MAJOR}.x/"
 METADATA_V4, METADATA_V6 = "169.254.0.0/16", ("fd20:ce::254", "fe80::/10")
+# 文字起こし（j-5015。app/gcp_compute/spec.py の transcribe_command・bundle.build_audio と同じ形）
+MAX_AUDIO = 48 << 20
+AUDIO = r"audio/input\.(?:opus|ogg|m4a|mp3|wav|flac)"
+WHISPER_PIP = "faster-whisper==1.2.1"
+# モデルは Hugging Face の版（コミット）を固定して取る。small 約 0.5GB・medium 約 1.5GB
+MODELS = {"small": ("Systran/faster-whisper-small", "536b0662742c02347bc0e980a01041f333bce120"),
+          "medium": ("Systran/faster-whisper-medium", "08e178d48790749d25932bbc082711ddcfdfbc4f")}
+MAX_TEXT = 10 << 20
 
 
 def params(read) -> dict[str, str]:
@@ -60,7 +72,8 @@ def unpack(data: bytes, sha: str, dest: Path) -> dict:
             if total > MAX_TOTAL or count > MAX_MEMBERS:
                 raise ValueError("too large")
             parts = info.name.split("/")
-            if not info.isreg() or info.name.startswith("/") or ".." in parts or "" in parts or info.size > 8 << 20:
+            big = re.fullmatch(AUDIO, info.name) and info.size <= MAX_AUDIO  # 録音 1 本だけは 8MB を超えてよい
+            if not info.isreg() or info.name.startswith("/") or ".." in parts or "" in parts or info.size > 8 << 20 and not big:
                 raise ValueError("bad member")
             path = dest.joinpath(*parts)
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -91,6 +104,27 @@ def repo_cmd(cmd: dict, kind: str) -> dict:
     return {"kind": kind, "pages": pages, "scripts": scripts, "serve": serve, "port": port}
 
 
+def transcribe_cmd(cmd: dict) -> dict:
+    """文字起こしの cmd.json の形を見て、決め打ちの欄だけの写しを返す（形が違えば ValueError）。"""
+    model, audio, offset = cmd.get("model"), cmd.get("audio"), cmd.get("offset")
+    if set(cmd) != {"kind", "model", "lang", "audio", "offset"} or model not in MODELS or cmd.get("lang") != "ja" \
+            or not isinstance(audio, str) or not re.fullmatch(AUDIO, audio) or type(offset) is not int or not 0 <= offset <= 86400:
+        raise ValueError("bad args")
+    return {"model": model, "audio": audio, "offset": offset}
+
+
+# workflow の kind（VM の区分）→ その区分の VM で cmd.json が選べる種類（j-5015）。workflow を変えずに種類を足すため、
+# 区分は今の選択肢（pytest・shots・run）のまま、本当の種類は SHA-256 で縛った写しの cmd.json で決める。ここに無い組は流さない
+ROUTES = {"pytest": ("pytest",), "shots": ("shots",), "run": ("run", "transcribe")}
+
+
+def route(vm_kind: str, cmd: dict) -> str:
+    kind = cmd.get("kind")
+    if not isinstance(kind, str) or kind not in ROUTES.get(vm_kind, ()):
+        raise ValueError("kind mismatch")
+    return kind
+
+
 def argv(cmd: dict, kind: str, out: Path, python: str = "/opt/hq/venv/bin/python") -> list[str]:
     """決め打ち。cmd.json の文字は形を見てから引数 1 個として渡す（シェルを通さない）。"""
     if cmd.get("kind") != kind:
@@ -99,6 +133,8 @@ def argv(cmd: dict, kind: str, out: Path, python: str = "/opt/hq/venv/bin/python
         return [python, "-I", "/opt/hq/repo.py", str(out), kind, json.dumps(repo_cmd(cmd, kind), sort_keys=True)]
     if kind == "run" or "repo" in cmd:
         raise ValueError("bad args")
+    if kind == "transcribe":  # 決め打ちの transcribe.py に、形を見た写しを JSON 1 個の引数で渡す
+        return [python, "-I", "/opt/hq/transcribe.py", str(out), json.dumps(transcribe_cmd(cmd), sort_keys=True)]
     if kind == "pytest":
         tests, expr = cmd.get("tests", []), cmd.get("expr", "")
         if not isinstance(tests, list) or not all(isinstance(t, str) and re.fullmatch(TEST, t) for t in tests) or expr and not re.fullmatch(EXPR, expr):
@@ -203,6 +239,36 @@ finally:
 '''
 
 
+# 文字起こし（j-5015）。流すユーザー（hqrunner）が外向き通信なしで動かす。モデルは root が先に /opt/hq/models/<名> に置いた物だけ読む
+TRANSCRIBE = '''import json, os, sys, time
+os.environ["HF_HUB_OFFLINE"] = "1"
+from faster_whisper import WhisperModel
+out, cmd = sys.argv[1], json.loads(sys.argv[2])
+off = cmd["offset"]
+t0 = time.time()
+model = WhisperModel("/opt/hq/models/" + cmd["model"], device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 2)
+segments, info = model.transcribe(cmd["audio"], language="ja", beam_size=5, vad_filter=True, condition_on_previous_text=False)
+
+
+def hms(sec):
+    sec = int(sec)
+    return "%02d:%02d:%02d" % (sec // 3600, sec % 3600 // 60, sec % 60)
+
+
+rows, lines = [], []
+for seg in segments:
+    text = seg.text.strip()
+    rows.append({"start": round(seg.start + off, 2), "end": round(seg.end + off, 2), "text": text})
+    lines.append("[" + hms(seg.start + off) + "] " + text)
+    print(hms(seg.start + off), flush=True)  # ログには時刻だけ（本文は結果のファイルにだけ置く）
+with open(out + "/segments.json", "w", encoding="utf-8") as fh:
+    json.dump(rows, fh, ensure_ascii=False)
+with open(out + "/transcript.txt", "w", encoding="utf-8") as fh:
+    fh.write("\\n".join(lines) + "\\n")
+print("segments=%d audio_sec=%.0f took_sec=%.0f" % (len(rows), info.duration, time.time() - t0), flush=True)
+'''
+
+
 def node_tarball(sums: str) -> tuple[str, str]:
     """SHASUMS256.txt から linux-x64 の tar.xz の (名前, SHA-256)。無い・形が違えば ValueError。"""
     m = re.search(rf"^([0-9a-f]{{64}})  (node-v{NODE_MAJOR}\.[0-9]+\.[0-9]+-linux-x64\.tar\.xz)$", sums, re.M)
@@ -248,8 +314,8 @@ def firewall(repo: bool) -> list[list[str]]:
 def collect(out: Path, log: bytes, code: int) -> bytes:
     """結果を集める。リンク・FIFO は読まない・許した名前だけ・ログは末尾だけ。ログと終了コードは root が持っている物を使う。"""
     files: dict[str, bytes] = {"log.txt": log[-MAX_LOG:], "exit.json": json.dumps({"code": code}).encode()}
-    for rel in ["junit.xml", *[f"shots/{n}" for n in sorted(os.listdir(out / "shots") if (out / "shots").is_dir() and not (out / "shots").is_symlink() else [])]]:
-        if not re.fullmatch(r"junit\.xml|shots/[A-Za-z0-9_-]{1,60}\.png", rel):
+    for rel in ["junit.xml", "transcript.txt", "segments.json", *[f"shots/{n}" for n in sorted(os.listdir(out / "shots") if (out / "shots").is_dir() and not (out / "shots").is_symlink() else [])]]:
+        if not re.fullmatch(r"junit\.xml|transcript\.txt|segments\.json|shots/[A-Za-z0-9_-]{1,60}\.png", rel):
             continue
         try:
             fd = os.open(out / rel, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -295,19 +361,31 @@ def gcs(p: dict[str, str], method: str, name: str, data: bytes | None = None) ->
         return res.read(MAX_INPUT + 1)
 
 
-def prepare(kind: str, repo: bool = False) -> None:
+def install_model(name: str, sh) -> None:
+    """faster-whisper のモデルを、版（コミット）を固定して /opt/hq/models/<名> に置く（root・外向き通信あり）。"""
+    repo_id, rev = MODELS[name]
+    code = ("import sys; from huggingface_hub import snapshot_download; "
+            "snapshot_download(sys.argv[1], revision=sys.argv[2], local_dir=sys.argv[3], allow_patterns=['config.json', 'model.bin', 'tokenizer.json', 'vocabulary*'])")
+    sh("/opt/hq/venv/bin/python", "-I", "-c", code, repo_id, rev, f"/opt/hq/models/{name}")
+    sh("chmod", "-R", "a+rX", "/opt/hq/models")
+
+
+def prepare(kind: str, repo: bool = False, model: str = "") -> None:
     sh = lambda *a: subprocess.run(a, check=True, timeout=600)  # noqa: E731
     sh("apt-get", "update", "-qq")
     sh("apt-get", "install", "-y", "-qq", "--no-install-recommends", "python3-venv", "git", "tmux", "imagemagick", "ffmpeg", "iptables",
        *(["g++", "make", "xz-utils"] if repo else []))
     sh("python3", "-m", "venv", "/opt/hq/venv")
-    pkgs = [*([] if repo else PIP), *(["playwright==1.57.0"] if kind == "shots" else [])]
+    pkgs = [WHISPER_PIP] if kind == "transcribe" else [*([] if repo else PIP), *(["playwright==1.57.0"] if kind == "shots" else [])]
     if pkgs:
         sh("/opt/hq/venv/bin/pip", "install", "-q", *pkgs)
     if kind == "shots":
         os.environ["PLAYWRIGHT_BROWSERS_PATH"] = "/opt/hq/browsers"
         sh("/opt/hq/venv/bin/python", "-m", "playwright", "install", "--with-deps", "chromium")
         Path("/opt/hq/shots.py").write_text(SHOTS)
+    if kind == "transcribe":
+        install_model(model, sh)
+        Path("/opt/hq/transcribe.py").write_text(TRANSCRIBE)
     if repo:
         install_node()
         Path("/opt/hq/repo.py").write_text(REPO)
@@ -328,9 +406,10 @@ def main() -> int:
     side = f"{p['job']}/{p['run']}"
     try:
         cmd = unpack(gcs(p, "GET", f"in/{side}/input.tar.gz"), p["sha256"], WORK)
-        args = argv(cmd, p["kind"], OUT)
+        kind = route(p["kind"], cmd)
+        args = argv(cmd, kind, OUT)
         repo = cmd.get("repo") is True
-        prepare(p["kind"], repo)
+        prepare(kind, repo, cmd.get("model", "") if kind == "transcribe" else "")
         OUT.mkdir(parents=True)
         for path in (WORK, OUT):
             subprocess.run(["chown", "-R", f"{USER}:{USER}", str(path)], check=True)
@@ -346,6 +425,9 @@ def main() -> int:
             fh.seek(max(0, os.fstat(fh.fileno()).st_size - MAX_LOG))
             tail = fh.read(MAX_LOG)
         result = collect(OUT, tail, code)
+        if kind == "transcribe":  # 録音と結果の写しを、置く前にこの VM の上から消す（ディスクも VM と一緒に消える）
+            shutil.rmtree(WORK, ignore_errors=True)
+            shutil.rmtree(OUT, ignore_errors=True)
         gcs(p, "POST", f"out/{side}/result.tar.gz", result)
         note = attest(result, p, lambda aud: meta("service-accounts/default/identity?" + urllib.parse.urlencode({"audience": aud, "format": "full"})))
         gcs(p, "POST", f"out/{side}/attest.json", note)
