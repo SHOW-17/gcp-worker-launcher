@@ -29,7 +29,7 @@ Worker VM とは別のプール・SA・ロールを使う、計算だけの VM �
 |---|---|
 | `compute/c1.sh` | Cloud Shell の 1 行から呼ぶ。下見 → 予算の通知 → `setup-compute.sh` → 読み返し。質問はしない。VM は作らない |
 | `compute/setup-compute.sh` | 計算用の部品を作り、読み返す |
-| `compute/vm_startup.sh`・`vm_runner.py` | 計算用 VM の中で動く物 |
+| `compute/vm_startup.sh`・`vm_runner.py` | 計算用 VM の中で動く物。種類は `pytest`・`shots`・`run`。cmd.json に `"repo": true` の写し（自社リポ）は、Node 24 を nodejs.org の公式の tar.xz から SHASUMS256.txt と照合して入れ、決め打ちの手順（npm ci → npm run <script>・build → serve → 撮影・pytest）だけを流す。流すユーザーには依存の取得のため外向き通信を許すが、metadata（169.254.0.0/16・fd20:ce::254・fe80::/10）は塞ぐ。それ以外の写しは今までどおり 127.0.0.1 だけ |
 | `compute/lightsail-jwks.json` | 計算用の部品を使う側（Lightsail）の公開鍵 1 本。Workload Identity の入口に直接登録する（サービスアカウントの鍵は作らない） |
 | `docs/lightsail/`・`docs/.nojekyll` | 同じ公開鍵の発行元の情報（`.well-known/openid-configuration`・`jwks.json`）。GitHub Pages（main の `/docs`）を有効にしたときだけ配られる。今は無効 |
 
