@@ -43,8 +43,11 @@ REPO_TEST, SCRIPT = r"(?:[A-Za-z0-9_][A-Za-z0-9_-]{0,60}/){0,6}test_[A-Za-z0-9_]
 NODE_MAJOR = 24
 NODE_DIST = f"https://nodejs.org/dist/latest-v{NODE_MAJOR}.x/"
 METADATA_V4, METADATA_V6 = "169.254.0.0/16", ("fd20:ce::254", "fe80::/10")
-# 文字起こし（j-5015。app/gcp_compute/spec.py の transcribe_command・bundle.build_audio と同じ形）
-MAX_AUDIO = 48 << 20
+# 文字起こし（j-5015。app/gcp_compute/spec.py の transcribe_command・archive.pack(audio=True) と同じ形）
+# 録音は変換前（m4a など）のまま来るので、文字起こしの写しだけ大きい枠（j-5060。archive.MAX_AUDIO・MAX_AUDIO_INPUT と同じ値）
+MAX_AUDIO = 300 << 20
+MAX_AUDIO_INPUT = MAX_AUDIO + (1 << 20)
+WINDOW_SEC = {"small": 35 * 60, "medium": 12 * 60}  # 1 回の窓の上限（spec.MAX_AUDIO_SEC と同じ）
 AUDIO = r"audio/input\.(?:opus|ogg|m4a|mp3|wav|flac)"
 WHISPER_PIP = "faster-whisper==1.2.1"
 # モデルは Hugging Face の版（コミット）を固定して取る。small 約 0.5GB・medium 約 1.5GB
@@ -63,22 +66,25 @@ def params(read) -> dict[str, str]:
 
 def unpack(data: bytes, sha: str, dest: Path) -> dict:
     """照合してから展開する。通常ファイルだけ・フォルダの外には書かない。cmd.json も同じ SHA-256 の中にある。"""
-    if len(data) > MAX_INPUT or hashlib.sha256(data).hexdigest() != sha:
+    if len(data) > MAX_AUDIO_INPUT or hashlib.sha256(data).hexdigest() != sha:
         raise ValueError("sha256 mismatch")
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
         total = count = 0
         for info in tar:
-            total, count = total + max(info.size, 0), count + 1
+            parts = info.name.split("/")
+            big = re.fullmatch(AUDIO, info.name) and info.size <= MAX_AUDIO  # 録音 1 本だけは 8MB を超えてよい・合計には数えない（j-5060）
+            total, count = total + (0 if big else max(info.size, 0)), count + 1
             if total > MAX_TOTAL or count > MAX_MEMBERS:
                 raise ValueError("too large")
-            parts = info.name.split("/")
-            big = re.fullmatch(AUDIO, info.name) and info.size <= MAX_AUDIO  # 録音 1 本だけは 8MB を超えてよい
             if not info.isreg() or info.name.startswith("/") or ".." in parts or "" in parts or info.size > 8 << 20 and not big:
                 raise ValueError("bad member")
             path = dest.joinpath(*parts)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(tar.extractfile(info).read())
-    return json.loads((dest / ".hq-compute/cmd.json").read_text())
+    cmd = json.loads((dest / ".hq-compute/cmd.json").read_text())
+    if len(data) > MAX_INPUT and (not isinstance(cmd, dict) or cmd.get("kind") != "transcribe"):  # 大きい枠は文字起こしの写しだけ
+        raise ValueError("too large")
+    return cmd
 
 
 def repo_cmd(cmd: dict, kind: str) -> dict:
@@ -107,10 +113,16 @@ def repo_cmd(cmd: dict, kind: str) -> dict:
 def transcribe_cmd(cmd: dict) -> dict:
     """文字起こしの cmd.json の形を見て、決め打ちの欄だけの写しを返す（形が違えば ValueError）。"""
     model, audio, offset = cmd.get("model"), cmd.get("audio"), cmd.get("offset")
-    if set(cmd) != {"kind", "model", "lang", "audio", "offset"} or model not in MODELS or cmd.get("lang") != "ja" \
+    base = {"kind", "model", "lang", "audio", "offset"}
+    if set(cmd) not in (base, base | {"start", "length"}) or model not in MODELS or cmd.get("lang") != "ja" \
             or not isinstance(audio, str) or not re.fullmatch(AUDIO, audio) or type(offset) is not int or not 0 <= offset <= 86400:
         raise ValueError("bad args")
-    return {"model": model, "audio": audio, "offset": offset}
+    if "start" not in cmd:  # 前もって 16kHz にして分けた録音（j-5015 の形）。そのまま文字にする
+        return {"model": model, "audio": audio, "offset": offset}
+    start, length = cmd["start"], cmd["length"]  # 変換前の録音の窓（j-5060）。VM が窓だけを 16kHz モノラルに変える
+    if type(start) is not int or not 0 <= start <= 6 * 3600 or type(length) is not int or not 1 <= length <= WINDOW_SEC[model]:
+        raise ValueError("bad args")
+    return {"model": model, "audio": audio, "offset": offset, "start": start, "length": length}
 
 
 # workflow の kind（VM の区分）→ その区分の VM で cmd.json が選べる種類（j-5015）。workflow を変えずに種類を足すため、
@@ -240,14 +252,22 @@ finally:
 
 
 # 文字起こし（j-5015）。流すユーザー（hqrunner）が外向き通信なしで動かす。モデルは root が先に /opt/hq/models/<名> に置いた物だけ読む
-TRANSCRIBE = '''import json, os, sys, time
+# 変換前の録音（cmd に start・length がある・j-5060）は、その窓だけを ffmpeg（root が apt で入れた物）で 16kHz モノラルの wav にしてから読む。
+# wav は写しのフォルダ（このユーザーの物・結果を置く前に root が消す）に置く。結果の時刻には offset と start を足す
+TRANSCRIBE = '''import json, os, subprocess, sys, time
 os.environ["HF_HUB_OFFLINE"] = "1"
 from faster_whisper import WhisperModel
 out, cmd = sys.argv[1], json.loads(sys.argv[2])
-off = cmd["offset"]
+off = cmd["offset"] + cmd.get("start", 0)
 t0 = time.time()
+src = cmd["audio"]
+if "length" in cmd:
+    src = "audio/window.wav"
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", str(cmd["start"]), "-t", str(cmd["length"]), "-i", cmd["audio"],
+                    "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-y", src], check=True, timeout=900)
+    print("converted_sec=%.0f" % (time.time() - t0), flush=True)
 model = WhisperModel("/opt/hq/models/" + cmd["model"], device="cpu", compute_type="int8", cpu_threads=os.cpu_count() or 2)
-segments, info = model.transcribe(cmd["audio"], language="ja", beam_size=5, vad_filter=True, condition_on_previous_text=False)
+segments, info = model.transcribe(src, language="ja", beam_size=5, vad_filter=True, condition_on_previous_text=False)
 
 
 def hms(sec):
@@ -358,7 +378,7 @@ def gcs(p: dict[str, str], method: str, name: str, data: bytes | None = None) ->
             {"uploadType": "media", "name": name, "ifGenerationMatch": "0"})
     req = urllib.request.Request(url, data=data, method=method, headers={"Authorization": f"Bearer {token}"})
     with urllib.request.urlopen(req, timeout=120) as res:
-        return res.read(MAX_INPUT + 1)
+        return res.read(MAX_AUDIO_INPUT + 1)  # 文字起こしの写しが一番大きい（j-5060）。種類ごとの上限は unpack が見る
 
 
 def install_model(name: str, sh) -> None:
