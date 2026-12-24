@@ -74,13 +74,13 @@ jobs:
           service_account: compute-launcher@${{ env.PROJECT_ID }}.iam.gserviceaccount.com
       - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
 
-      - name: VM を作る（同時 2 台・60 分で自動削除）
+      - name: VM を作る（同時 4 台・60 分で自動削除）
         if: inputs.action == 'create'
         run: |
           set -euo pipefail
           rows=$(bash -c "$LIST_SH")
           n=$(awk -F, '$4 == "gcp-compute" { n++ } END { print n + 0 }' <<< "$rows")
-          [ "$n" -lt 2 ] || { echo "::error::計算用の VM がすでに ${n} 台ある"; exit 1; }
+          [ "$n" -lt 4 ] || { echo "::error::計算用の VM がすでに ${n} 台ある"; exit 1; }
           gcloud compute instances create "$VM_NAME" --project="$PROJECT_ID" --zone="$ZONE" \
             --machine-type=e2-standard-2 --max-run-duration=60m --instance-termination-action=DELETE \
             --service-account="compute-runtime@${PROJECT_ID}.iam.gserviceaccount.com" \
