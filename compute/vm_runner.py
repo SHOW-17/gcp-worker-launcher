@@ -333,20 +333,28 @@ def firewall(repo: bool) -> list[list[str]]:
 
 def collect(out: Path, log: bytes, code: int) -> bytes:
     """結果を集める。リンク・FIFO は読まない・許した名前だけ・ログは末尾だけ。ログと終了コードは root が持っている物を使う。"""
-    files: dict[str, bytes] = {"log.txt": log[-MAX_LOG:], "exit.json": json.dumps({"code": code}).encode()}
+    files: dict[str, bytes] = {"log.txt": log[-MAX_LOG:]}
+    junit: dict[str, object] = {"why": "missing"}  # junit.xml を入れなかった理由と大きさ。exit.json に書く（受け取る側は archive.exit_note・j-5788）
     for rel in ["junit.xml", "transcript.txt", "segments.json", *[f"shots/{n}" for n in sorted(os.listdir(out / "shots") if (out / "shots").is_dir() and not (out / "shots").is_symlink() else [])]]:
         if not re.fullmatch(r"junit\.xml|transcript\.txt|segments\.json|shots/[A-Za-z0-9_-]{1,60}\.png", rel):
             continue
         try:
             fd = os.open(out / rel, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except OSError:
+        except OSError as exc:
+            if rel == "junit.xml" and not isinstance(exc, FileNotFoundError):
+                junit = {"why": "not_regular"}  # リンクなど
             continue
         with os.fdopen(fd, "rb") as fh:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                junit = {"why": "not_regular"} if rel == "junit.xml" else junit
                 continue
             data = fh.read((10 << 20) + 1)
+        if rel == "junit.xml" and len(data) > 10 << 20:
+            junit = {"why": "too_big", "bytes": max(info.st_size, len(data))}
         if len(data) <= 10 << 20 and (not rel.startswith("shots/") or len(data) <= MAX_SHOT):
             files[rel] = data
+    files["exit.json"] = json.dumps({"code": code, **({} if "junit.xml" in files else {"junit": junit})}).encode()
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w:gz", format=tarfile.USTAR_FORMAT) as tar:
         for name, data in files.items():
