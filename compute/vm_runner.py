@@ -23,6 +23,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -33,6 +34,8 @@ WORK, OUT = Path("/srv/hq/src"), Path("/srv/hq/out")
 USER = "hqrunner"
 MAX_INPUT, MAX_TOTAL, MAX_MEMBERS = 100 << 20, 160 << 20, 5000  # 送り手（app/gcp_compute/archive.py）と同じ値
 MAX_LOG, MAX_SHOT = 4 << 20, 4 << 20
+# 流すコマンドの上限（秒）。準備が長引いた分は縮め、vm_startup.sh の 45 分より 2 分前までに終える（結果を置く時間を残す・j-5920）
+RUN_SEC, RUN_UNTIL_SEC = 40 * 60, 43 * 60
 PIP = ["fastapi==0.141.1", "starlette==1.6.0", "uvicorn==0.52.4", "Jinja2==3.1.6", "PyYAML==6.0.3", "python-multipart==0.0.32",
        "httpx==0.28.1", "pywebpush==2.5.0", "requests==2.34.2", "pytest==9.1.1", "cryptography==50.0.1"]
 SHAPES = {"job": r"j-[0-9]{4,6}", "run": r"[1-9][0-9]{0,3}", "sha256": r"[0-9a-f]{64}", "kind": r"pytest|shots|run", "bucket": r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]"}
@@ -331,7 +334,20 @@ def firewall(repo: bool) -> list[list[str]]:
     return rules
 
 
-def collect(out: Path, log: bytes, code: int) -> bytes:
+def run_limit(spent: float) -> int:
+    """runner が動き出してから spent 秒たった時点で、流すコマンドに使ってよい秒数。"""
+    return max(60, min(RUN_SEC, int(RUN_UNTIL_SEC - spent)))
+
+
+def run_limited(args: list[str], limit: int, **kw) -> tuple[int, int]:
+    """(終了コード, 打ち切った上限の秒数か 0)。上限に当たっても例外にせず、そこまでのログを返せるようにする（j-5920）。"""
+    try:
+        return subprocess.run(args, timeout=limit, **kw).returncode, 0
+    except subprocess.TimeoutExpired:
+        return 124, limit
+
+
+def collect(out: Path, log: bytes, code: int, timeout: int = 0) -> bytes:
     """結果を集める。リンク・FIFO は読まない・許した名前だけ・ログは末尾だけ。ログと終了コードは root が持っている物を使う。"""
     files: dict[str, bytes] = {"log.txt": log[-MAX_LOG:]}
     junit: dict[str, object] = {"why": "missing"}  # junit.xml を入れなかった理由と大きさ。exit.json に書く（受け取る側は archive.exit_note・j-5788）
@@ -354,7 +370,7 @@ def collect(out: Path, log: bytes, code: int) -> bytes:
             junit = {"why": "too_big", "bytes": max(info.st_size, len(data))}
         if len(data) <= 10 << 20 and (not rel.startswith("shots/") or len(data) <= MAX_SHOT):
             files[rel] = data
-    files["exit.json"] = json.dumps({"code": code, **({} if "junit.xml" in files else {"junit": junit})}).encode()
+    files["exit.json"] = json.dumps({"code": code, **({"timeout": timeout} if timeout else {}), **({} if "junit.xml" in files else {"junit": junit})}).encode()
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w:gz", format=tarfile.USTAR_FORMAT) as tar:
         for name, data in files.items():
@@ -430,6 +446,7 @@ def mark(exc: BaseException) -> bytes:
 
 
 def main() -> int:
+    began = time.monotonic()
     p = params(lambda path: meta(path))
     side = f"{p['job']}/{p['run']}"
     try:
@@ -447,12 +464,13 @@ def main() -> int:
         for prep in (["git", "init", "-q"], ["git", "add", "-f", "."], ["git", "commit", "-q", "-m", "copy"]):
             subprocess.run(prep, cwd=WORK, env=env, user=USER, group=USER, check=True, timeout=120)
         with open("/opt/hq/log.txt", "wb") as log:
-            code = subprocess.run(args, cwd=WORK, env=env, user=USER, group=USER, stdout=log, stderr=subprocess.STDOUT, timeout=1800).returncode
+            limit = run_limit(time.monotonic() - began)
+            code, cut = run_limited(args, limit, cwd=WORK, env={**env, "HQ_TEST_LIMIT_SEC": str(limit)}, user=USER, group=USER, stdout=log, stderr=subprocess.STDOUT)
         subprocess.run(["pkill", "-KILL", "-u", USER])
         with open("/opt/hq/log.txt", "rb") as fh:
             fh.seek(max(0, os.fstat(fh.fileno()).st_size - MAX_LOG))
             tail = fh.read(MAX_LOG)
-        result = collect(OUT, tail, code)
+        result = collect(OUT, tail, code, cut)
         if kind == "transcribe":  # 録音と結果の写しを、置く前にこの VM の上から消す（ディスクも VM と一緒に消える）
             shutil.rmtree(WORK, ignore_errors=True)
             shutil.rmtree(OUT, ignore_errors=True)
